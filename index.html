@@ -2110,16 +2110,26 @@
 
 function queueSupabaseSync(key, value, delayMs = 250) {
       if (!sbClient || isApplyingRemoteState || !currentSession) return;
+      if (!queueSupabaseSync.chains) queueSupabaseSync.chains = Object.create(null);
       if (supabaseSyncTimers[key]) clearTimeout(supabaseSyncTimers[key]);
-      supabaseSyncTimers[key] = setTimeout(async () => {
-        try {
-          await vanakAuthRequest('state_save', { key, data: value }, true);
-          setCloudBadgeStatus('اطلاعات در سرور ذخیره شد', 'ok');
-        } catch (error) {
-          setCloudBadgeStatus('خطا در ذخیره‌سازی سرور', 'err');
-          console.error('Vanak state sync failed:', key, error);
-          showToast(`ذخیره اطلاعات در سرور انجام نشد: ${error.message || 'خطای ارتباط'}`, 'error');
-        }
+      supabaseSyncTimers[key] = setTimeout(() => {
+        const getter = KEY_TO_GETTER[key];
+        if (!getter || !currentSession) return;
+        // Read the latest in-memory snapshot at send time, then serialize writes
+        // per key so slower earlier requests cannot finish after newer ones.
+        const latestValue = getter();
+        const previous = queueSupabaseSync.chains[key] || Promise.resolve();
+        queueSupabaseSync.chains[key] = previous.catch(() => {}).then(async () => {
+          try {
+            await vanakAuthRequest('state_save', { key, data: latestValue }, true);
+            setCloudBadgeStatus('اطلاعات در سرور ذخیره شد', 'ok');
+          } catch (error) {
+            setCloudBadgeStatus('خطا در ذخیره‌سازی سرور', 'err');
+            console.error('Vanak state sync failed:', key, error);
+            showToast(`ذخیره اطلاعات در سرور انجام نشد: ${error.message || 'خطای ارتباط'}`, 'error');
+            throw error;
+          }
+        }).catch(() => {});
       }, delayMs);
     }
 
@@ -2571,6 +2581,116 @@ function subscribeSupabaseRealtime() {
       }
       if (cloudPollTimer) clearInterval(cloudPollTimer);
       cloudPollTimer = setInterval(() => refreshCloudState(true), 20000);
+    }
+
+    async function restoreVanakSessionAfterRefresh() {
+      if (!sbClient?.auth) return false;
+      let session = null;
+      try {
+        const { data, error } = await sbClient.auth.getSession();
+        if (error) throw error;
+        session = data?.session || null;
+      } catch (error) {
+        console.warn('Could not restore Supabase auth session:', error?.message || error);
+        setCloudBadgeStatus('بازیابی نشست ناموفق بود', 'warn');
+        return false;
+      }
+      if (!session?.access_token) return false;
+
+      const localSessionToken = localStorage.getItem(VANAK_ACTIVE_SESSION_KEY) || '';
+      if (!/^[0-9a-f]{64}$/.test(localSessionToken)) {
+        try { await sbClient.auth.signOut(); } catch (_) {}
+        localStorage.removeItem(VANAK_ACTIVE_SESSION_KEY);
+        showToast('شناسه نشست این دستگاه موجود نیست؛ لطفاً دوباره وارد شوید.', 'warning');
+        return false;
+      }
+
+      try {
+        const restored = await vanakAuthRequest('session_restore', {}, true);
+        const profile = restored?.profile;
+        if (!profile?.id || !profile?.role) throw new Error('اطلاعات حساب برای بازیابی کامل نیست.');
+
+        // Never run the first-time migration during a page refresh. That process
+        // can write legacy local data; refresh restoration must remain read-only.
+        const migrationReady = (restored.stored_keys || []).includes('vanak_v00_cloud_migration_v1');
+        if (profile.role === 'super_admin' && !migrationReady) {
+          showToast('نشست بازیابی شد، اما انتقال اولیه اطلاعات هنوز کامل نیست. برای جلوگیری از بازنویسی داده‌ها، ابتدا ورود عادی مدیریت اصلی لازم است.', 'warning');
+          return false;
+        }
+        if (profile.role !== 'super_admin' && !migrationReady) {
+          throw new Error('انتقال اولیه اطلاعات هنوز توسط مدیریت اصلی تکمیل نشده است.');
+        }
+
+        authUsers = Array.isArray(restored.users) ? restored.users : [];
+        if (profile.role !== 'super_admin') resetClientStateForRole(Object.keys(restored.state || {}));
+        if (restored.state) applySupabaseDataMap(restored.state);
+
+        const base = {
+          id:profile.id, authUserId:profile.id, username:profile.username,
+          financeAccessAll:profile.profile_data?.financeAccessAll === true
+        };
+        if (profile.role === 'super_admin') {
+          currentSession = { ...base, role:'complex_admin', name:profile.display_name || 'مدیریت مجتمع', block:null };
+          openAdminPanel();
+        } else if (profile.role === 'block_manager') {
+          const block = normalizeBlockCode(profile.block_code);
+          const manager = blockManagers.find(m => String(m.username || '').toLowerCase() === String(profile.username || '').toLowerCase()) || {};
+          currentSession = { ...base, role:'block_admin', name:profile.display_name || manager.name || 'مدیر بلوک', block, unitId:profile.unit_id || '' };
+          openAdminPanel();
+        } else if (profile.role === 'guard') {
+          const guard = guardsList.find(g => String(g.username || '').toLowerCase() === String(profile.username || '').toLowerCase()) || {};
+          const guardMeta = { ...guard, ...(profile.profile_data || {}), active:profile.profile_data?.shiftActive !== false };
+          if (guardMeta.inactiveDate && isGuardShiftDisabledToday(guardMeta)) throw new Error('شیفت این نگهبان غیرفعال شده است.');
+          currentSession = {
+            ...base, role:'guard',
+            fullName:profile.display_name || guard.fullName || `${guard.firstName || ''} ${guard.lastName || ''}`.trim() || 'نگهبان',
+            shift:profile.profile_data?.shift || guard.shift || 'day', guardMeta
+          };
+          openGuardPanel({ skipShiftAudit:true });
+        } else if (profile.role === 'resident') {
+          const block = normalizeBlockCode(profile.block_code);
+          let resident = residentsVehicles.find(r => r.deleted !== true && String(r.username || '').toLowerCase() === String(profile.username || '').toLowerCase());
+          if (!resident) resident = residentsVehicles.find(r => r.deleted !== true && normalizeBlockCode(r.block) === block && normalizeDigits(r.unit) === normalizeDigits(profile.unit_id));
+          if (!resident) throw new Error('اطلاعات واحد این حساب در فهرست ساکنان پیدا نشد.');
+          if (resident.active === false) throw new Error('حساب این واحد غیرفعال است. با مدیریت تماس بگیرید.');
+          resident.block = block;
+          activeResidentUnitId = resident.id;
+          currentSession = {
+            ...base, role:'resident', unitId:resident.id, block,
+            name:profile.display_name || resident.ownerName, guardAccess:profile.profile_data?.guardAccess === true,
+            guardShift:profile.profile_data?.guardShift || '',
+            guardMeta:{ authUserId:profile.id, fullName:profile.display_name || resident.ownerName, username:profile.username, shift:profile.profile_data?.guardShift || '', active:true }
+          };
+          collapseAuthBoxes(); hideAllViews();
+          document.getElementById('view-resident').classList.remove('hidden');
+          document.getElementById('resident-top-broadcast-banner')?.classList.add('hidden');
+          document.getElementById('resident-register-form-box')?.classList.add('hidden');
+          document.getElementById('resident-unit-window-box')?.classList.remove('hidden');
+          renderMyResidentRequest(); refreshIconsSafely();
+          await showResidentForcedNoticeIfNeeded();
+        } else {
+          throw new Error('نقش این حساب برای بازیابی پنل شناخته‌شده نیست.');
+        }
+
+        setCloudBadgeStatus('نشست و اطلاعات از سرور بازیابی شد', 'ok');
+        if (!cloudFocusHandlerInstalled) {
+          window.addEventListener('focus', () => refreshCloudState(true));
+          document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCloudState(true); });
+          cloudFocusHandlerInstalled = true;
+        }
+        if (cloudPollTimer) clearInterval(cloudPollTimer);
+        cloudPollTimer = setInterval(() => refreshCloudState(true), 20000);
+        return true;
+      } catch (error) {
+        if (error?.code === 'SESSION_REPLACED') return false;
+        console.error('Vanak session restoration failed:', error);
+        currentSession = null;
+        activeResidentUnitId = null;
+        goHome();
+        setCloudBadgeStatus('بازیابی اطلاعات ناموفق بود', 'warn');
+        showToast(error.message || 'بازیابی حساب پس از تازه‌سازی انجام نشد؛ لطفاً دوباره وارد شوید.', 'error');
+        return false;
+      }
     }
 
     function populateBlockSelects() {
@@ -3130,7 +3250,7 @@ function subscribeSupabaseRealtime() {
           }
         } else if (profileReturnTarget === 'guard' && currentSession) {
           const profileData = { ...(currentSession.guardMeta || {}), fullName };
-          await vanakAuthRequest('change_my_profile', { display_name:fullName, profile_data:profileData }, true);
+          await vanakAuthRequest('change_my_profile', { display_name:fullName }, true);
           currentSession.fullName = fullName;
           currentSession.guardMeta = profileData;
           const g = guardsList.find(x => x.authUserId === currentSession.authUserId);
@@ -4039,12 +4159,12 @@ function subscribeSupabaseRealtime() {
     }
 
     /* ================= نگهبانی و اسکن QR ================= */
-    function openGuardPanel() {
+    function openGuardPanel(options = {}) {
       hideAllViews();
       document.getElementById('view-guard').classList.remove('hidden');
       const backToResident = document.getElementById('guard-return-resident-button');
       if (backToResident) backToResident.classList.toggle('hidden', currentSession?.baseRole !== 'resident');
-      checkShiftStartDelayReports(new Date());
+      if (!options.skipShiftAudit) checkShiftStartDelayReports(new Date());
       startStationTimerTicker();
       renderGuardPanel();
       refreshIconsSafely();
@@ -7186,13 +7306,13 @@ async function initApp() {
       syncVanakServerClock();
       setInterval(() => updateClockAndDateDisplay(new Date()), 1000);
       setInterval(syncVanakServerClock, 60000);
-      checkShiftStartDelayReports(new Date());
       startStationTimerTicker();
       refreshAllCaptchas();
       updateAllLockStatuses();
       refreshIconsSafely();
       // اطلاعات خصوصی فقط پس از احراز هویت از Edge Function دریافت می‌شوند.
-      // هیچ خواندن/نوشتن مستقیمی روی public.vanak_store انجام نمی‌شود.
+      // پس از Refresh، نشست فعال بازیابی می‌شود؛ این مسیر فقط خواندنی است.
+      await restoreVanakSessionAfterRefresh();
     }
 
     initApp();
